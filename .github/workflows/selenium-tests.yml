@@ -68,7 +68,7 @@ jobs:
       SELENIUM_REMOTE_URL: http://selenium:4444/wd/hub
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ui-build
 
