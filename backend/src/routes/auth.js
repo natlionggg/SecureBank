@@ -1,21 +1,65 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
 const { body } = require('express-validator');
+const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { writeLog } = require('../utils/logger');
 const { loginLimiter } = require('../middleware/rateLimiter');
 const { handleValidation, verifyCaptcha, PATTERNS } = require('../middleware/validation');
 const { requireAuth } = require('../middleware/auth');
 const { sendOtpEmail, verifyOtp } = require("../utils/otp");
-
-const crypto = require('crypto');
 const { verifyTOTP } = require('../utils/totp');
 
 const router = express.Router();
 
+// ====================================================================
+// CONSTANTS & SECURITY CONFIGURATIONS
+// ====================================================================
 const LOCK_THRESHOLD = Number(process.env.ACCOUNT_LOCK_THRESHOLD || 5);
 const LOCK_MINUTES = Number(process.env.ACCOUNT_LOCK_MINUTES || 15);
 const BCRYPT_ROUNDS = 12;
+
+const ENCRYPTION_KEY = Buffer.from(process.env.DB_ENCRYPTION_KEY || '0'.repeat(64), 'hex');
+const IV_LENGTH = 16;
+
+// Anti-Replay Cache Registry (Sitting at top scope to ensure clean instantiation)
+const usedTokensCache = new Set();
+setInterval(() => usedTokensCache.clear(), 30000); // Clear entries automatically every 30s
+
+// ====================================================================
+// CRYPTOGRAPHIC HELPER UTILITIES
+// ====================================================================
+function encryptSecret(text) {
+  if (!text) return null;
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+  let encrypted = cipher.update(text, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+  return `${iv.toString('hex')}:${encrypted}:${authTag}`;
+}
+
+function decryptSecret(text) {
+  if (!text) return null;
+  if (!text.includes(':')) return text; // Backward compatibility fallback for legacy plain text rows
+  
+  const [ivHex, encrypted, tagHex] = text.split(':');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', ENCRYPTION_KEY, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  let decrypted = decipher.update(encrypted, 'hex', 'utf8');
+  decrypted += decipher.final('utf8');
+  return decrypted;
+}
+
+function generateAccountNumber() {
+  let n = '';
+  for (let i = 0; i < 10; i++) n += Math.floor(Math.random() * 10).toString();
+  return n;
+}
+
+// ====================================================================
+// AUTHENTICATION ROUTES
+// ====================================================================
 
 // Generate a tiny arithmetic captcha and store the expected answer in the session.
 router.get('/captcha', (req, res) => {
@@ -38,11 +82,11 @@ router.post(
   '/register',
   [
     body('username').matches(PATTERNS.username).withMessage('Invalid username'),
-    body('password').matches(PATTERNS.password).withMessage('Password too weak'),
-    body('first_name').matches(PATTERNS.name),
-    body('last_name').matches(PATTERNS.name),
+    body('password').matches(PATTERNS.pin).withMessage('PIN must be exactly 6 digits'),
+    body('first_name').matches(PATTERNS.name).withMessage('First name cannot contain numbers or symbols'),
+    body('last_name').matches(PATTERNS.name).withMessage('Last name cannot contain numbers or symbols'),
     body('email').matches(PATTERNS.email),
-    body('phone_number').optional({ checkFalsy: true }).matches(PATTERNS.phone),
+    body('phone_number').matches(PATTERNS.phoneSG).withMessage('Phone number must be exactly 8 digits (no +65)'),
   ],
   handleValidation,
   async (req, res) => {
@@ -51,20 +95,23 @@ router.post(
     try {
       const [dupes] = await pool.execute(
         'SELECT user_id FROM users WHERE username = ? OR email = ? OR phone_number = ? LIMIT 1',
-        [username, email, phone_number || null]
+        [username, email, phone_number]
       );
       if (dupes.length) {
         return res.status(409).json({ error: 'Username, email, or phone number already in use' });
       }
 
+      // The PIN is hashed exactly like a password and stored in password_hash.
       const password_hash = await bcrypt.hash(password, BCRYPT_ROUNDS);
       const accountNumber = generateAccountNumber();
 
+      // New accounts start with 2FA armed but not yet set up: otp_enabled = TRUE
+      // and otp_secret = NULL, so the first login forces TOTP onboarding.
       await pool.execute(
         `INSERT INTO users
-          (username, password_hash, first_name, last_name, email, phone_number, account_number, balance, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
-        [username, password_hash, first_name, last_name, email, phone_number || null, accountNumber, 0]
+          (username, password_hash, first_name, last_name, email, phone_number, account_number, balance, status, otp_secret, otp_enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, 1)`,
+        [username, password_hash, first_name, last_name, email, phone_number, accountNumber, 0]
       );
 
       await writeLog({ userRole: 'user', action: 'REGISTER', status: 'success' });
@@ -84,90 +131,97 @@ router.post(
   [
     body('username').matches(PATTERNS.username).withMessage('Invalid username format'),
     body('password').isString().isLength({ min: 1, max: 128 }),
-    body('captcha').isString().isLength({ min: 1, max: 8 }),
+    body('captcha').isString().isLength({ min: 20, max: 2000 }),
   ],
   handleValidation,
   verifyCaptcha,
   (req, res) => handleLogin(req, res, 'user')
 );
 
-// Verify OTP
-router.post('/verify-otp', (req, res) => {
-  const { otp } = req.body;
+// Verify OTP Challenge & Onboarding Complete
+router.post('/verify-otp', async (req, res) => {
+  const { otp, tempSecret } = req.body;
 
-  // 1. Generic check: Ensure 2FA state exists
-  if (!req.session.pendingUser || !req.session.pendingUser.otp_secret) {
-    return res.status(401).json({ error: 'Invalid verification session.' });
+  // 1. Structural Check: Verify that an active login handshake session frame is alive
+  if (!req.session.pendingUser) {
+    await writeLog({ userRole: 'user', action: 'LOGIN_2FA', status: 'failure' });
+    return res.status(401).json({ error: 'Invalid verification session. Please sign in again.' });
   }
 
-  // 2. Verify the math using Google Authenticator logic
-  const isValid = verifyTOTP(otp, req.session.pendingUser.otp_secret);
+  const activeSecret = req.session.pendingUser.isSetupPending ? tempSecret : req.session.pendingUser.otp_secret;
+
+  if (!otp || !activeSecret) {
+    return res.status(400).json({ error: 'Verification token parameters are missing.' });
+  }
+
+  // 2. Anti-Replay Verification Guard Check
+  const replayCacheKey = `${req.session.pendingUser.id}:${otp}`;
+  if (usedTokensCache.has(replayCacheKey)) {
+    return res.status(401).json({ error: 'This verification code has already been used. Please wait for a new token.' });
+  }
+
+  // Cryptographically evaluate the math using your speakeasy utility
+  const isValid = verifyTOTP(otp, activeSecret);
 
   if (!isValid) {
     req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
-
-    // Check if they have reached the 3-strike limit
+    await writeLog({ userId: req.session.pendingUser?.id || null, userRole: 'user', action: 'LOGIN_2FA', status: 'failure' });
+    
     if (req.session.otpAttempts >= 3) {
       delete req.session.pendingUser;
       delete req.session.otpAttempts;
       
-      return req.session.save(() => {
+      return req.session.save((err) => {
+        if (err) return res.status(500).json({ error: 'Session save error' });
         res.status(401).json({ error: 'Too many failed attempts. Please sign in again.' });
       });
     }
     
-    return req.session.save(() => {
+    return req.session.save((err) => {
+      if (err) return res.status(500).json({ error: 'Session save error' });
       res.status(401).json({ error: 'Invalid verification code.' });
     });
   }
 
-  // 3. Success: Log the user in
+  // Token is valid! Mark it as spent for the remainder of its 30-second window
+  usedTokensCache.add(replayCacheKey);
+
+  // 3. Handshake Success: Finalize the state configurations
   const user = req.session.pendingUser;
-  delete user.otp_secret; // Security: Never leak the secret to the frontend
-  
-  req.session.regenerate(async (err) => {
-    if (err) return res.status(500).json({ error: 'Session error' });
-    
-    req.session.user = user;
-    
-    await writeLog({ userId: user.id, userRole: user.role, action: 'LOGIN_2FA', status: 'success' });
-    res.json({ user: req.session.user });
-  });
-});
-
-// Resend OTP
-/*
-router.post('/resend-otp', async (req, res) => {
-  // We don't need a captcha here because the user is already in the 2FA flow (pendingUser exists)
-  if (!req.session.pendingUser || !req.session.pendingUser.phone_number) {
-    return res.status(400).json({ error: 'No 2FA session found.' });
-  }
-
-  const otpCode = crypto.randomInt(100000, 1000000).toString();
-  
-  // Reuse the same logic for formatting
-  let formattedNumber = req.session.pendingUser.phone_number;
-  if (!formattedNumber.startsWith('+')) {
-    formattedNumber = '+65' + formattedNumber;
-  }
+  const userId = user.id;
 
   try {
-    await sendOTP(formattedNumber, otpCode);
-    req.session.expectedOTP = otpCode;
-    req.session.otpCreatedAt = Date.now();
-    req.session.otpAttempts = 0; // Reset attempts on resend
+    // SECURE WRITEBACK: Commit the key encrypted to the DB row ONLY after token roundtrip verification succeeds
+    if (user.isSetupPending) {
+      const encryptedSecret = encryptSecret(activeSecret);
+      await pool.execute(
+        'UPDATE users SET otp_secret = ?, otp_enabled = 1 WHERE user_id = ?',
+        [encryptedSecret, userId]
+      );
+      await writeLog({ userId, userRole: 'user', action: '2FA_SETUP', status: 'success' });
+    }
+
+    delete user.otp_secret; // Data Minimization: Wipe memory references before serialization
+    delete user.isSetupPending;
     
-    // SMART FIX: Save session before responding
-    req.session.save((err) => {
-      if (err) return res.status(500).json({ error: 'Session save error' });
-      res.json({ message: 'OTP resent' });
+    req.session.regenerate(async (err) => {
+      if (err) return res.status(500).json({ error: 'Session error' });
+      
+      req.session.user = user;
+      
+      // Forces the server to finish saving the session memory before replying
+      req.session.save(async (saveErr) => {
+        if (saveErr) return res.status(500).json({ error: 'Session save failure' });
+        
+        await writeLog({ userId: user.id, userRole: user.role, action: 'LOGIN_2FA', status: 'success' });
+        res.json({ user: req.session.user });
+      });
     });
   } catch (err) {
-    console.error('[resend-otp]', err);
-    res.status(500).json({ error: 'Failed to resend code' });
+    console.error('[verify-otp-onboarding]', err);
+    res.status(500).json({ error: 'Failed to complete authentication sequence.' });
   }
 });
-*/
 
 // Admin login.
 router.post(
@@ -176,7 +230,7 @@ router.post(
   [
     body('username').matches(PATTERNS.username),
     body('password').isString().isLength({ min: 1, max: 128 }),
-    body('captcha').isString().isLength({ min: 1, max: 8 }),
+    body('captcha').isString().isLength({ min: 20, max: 2000 }),
   ],
   handleValidation,
   verifyCaptcha,
@@ -186,14 +240,18 @@ router.post(
 // Logout for both roles.
 router.post('/logout', requireAuth(), (req, res) => {
   const { id, role } = req.session.user;
-  req.session.destroy((err) => {
-    if (err) return res.status(500).json({ error: 'Logout failed' });
+  req.session.destroy(async (err) => {
+    if (err) {
+      await writeLog({ userId: id, userRole: role, action: 'LOGOUT', status: 'failure' });
+      return res.status(500).json({ error: 'Logout failed' });
+    }
     res.clearCookie(process.env.SESSION_COOKIE_NAME || 'securebank.sid');
-    writeLog({ userId: id, userRole: role, action: 'LOGOUT', status: 'success' });
+    await writeLog({ userId: id, userRole: role, action: 'LOGOUT', status: 'success' });
     res.json({ message: 'Logged out' });
   });
 });
 
+// Core internal identity evaluator logic handler
 async function handleLogin(req, res, role) {
   const { username, password } = req.body;
   const table = role === 'admin' ? 'admins' : 'users';
@@ -249,41 +307,48 @@ async function handleLogin(req, res, role) {
       );
     }
 
-    // --- 2FA IMPLEMENTATION ---
-    if (role === 'user' && account.otp_enabled && account.otp_secret) {
-      
-      // We don't log them in yet! We save the user details AND their secret in their temporary session
-      req.session.pendingUser = {
-        id: account[idCol],
-        username: account.username,
-        first_name: account.first_name,
-        last_name: account.last_name,
-        email: account.email,
-        phone_number: account.phone_number,
-        role: role,
-        account_number: account.account_number || null,
-        otp_secret: account.otp_secret // Need this for the verify route
-      };
-      
-      req.session.otpAttempts = 0;
+    // --- 2FA IMPLEMENTATION CONTROL ENGINE ---
+    if (role === 'user') {
+      const hasUserDisabledMFA = account.otp_enabled === 0 && account.otp_secret === null;
 
-      return req.session.save((err) => {
-        if (err) {
-          console.error('Session save error:', err);
-          return res.status(500).json({ error: 'Internal server error' });
-        }
-        return res.status(202).json({ 
-            message: 'Awaiting Authenticator Code', 
-            requires2FA: true 
+      if (!hasUserDisabledMFA) {
+        const isSetupPending = account.otp_secret === null;
+        const plainSecret = account.otp_secret ? decryptSecret(account.otp_secret) : null;
+
+        req.session.pendingUser = {
+          id: String(account[idCol]),
+          username: account.username,
+          first_name: account.first_name,
+          last_name: account.last_name,
+          email: account.email,
+          role: role,
+          account_number: account.account_number || null,
+          otp_secret: plainSecret,
+          isSetupPending: isSetupPending
+        };
+        
+        req.session.otpAttempts = 0;
+
+        return req.session.save((err) => {
+          if (err) {
+            console.error('Session save error:', err);
+            return res.status(500).json({ error: 'Internal server error' });
+          }
+          
+          return res.status(202).json({ 
+            message: isSetupPending ? 'Awaiting Mandatory 2FA Onboarding' : 'Awaiting Authenticator Challenge Code', 
+            requires2FA: true,
+            isSetupPending: isSetupPending
+          });
         });
-      });
+      }
     }
     // ------------------------------------------
 
     req.session.regenerate((err) => {
       if (err) return res.status(500).json({ error: 'Session error' });
       req.session.user = {
-        id: account[idCol],
+        id: String(account[idCol]),
         username: account.username,
         first_name: account.first_name,
         last_name: account.last_name,
@@ -291,8 +356,13 @@ async function handleLogin(req, res, role) {
         role,
         account_number: account.account_number || null,
       };
-      writeLog({ userId: account[idCol], userRole: role, action: 'LOGIN', status: 'success' });
-      res.json({ user: req.session.user });
+
+      req.session.save(async (saveErr) => {
+        if (saveErr) return res.status(500).json({ error: 'Session save failure' });
+        
+        writeLog({ userId: req.session.user.id, userRole: role, action: 'LOGIN', status: 'success' });
+        res.json({ user: req.session.user });
+      });
     });
   } catch (err) {
     console.error('[login]', err);
@@ -301,13 +371,7 @@ async function handleLogin(req, res, role) {
   }
 }
 
-function generateAccountNumber() {
-  let n = '';
-  for (let i = 0; i < 10; i++) n += Math.floor(Math.random() * 10).toString();
-  return n;
-}
-
-router.post('/check-email', async (req, res) => {
+router.post('/check-email', verifyCaptcha, async (req, res) => {
   const { email } = req.body;
   const [rows] = await pool.execute(
     'SELECT username FROM users WHERE email = ? LIMIT 1',
@@ -319,12 +383,19 @@ router.post('/check-email', async (req, res) => {
 
 router.post('/reset-password', async (req, res) => {
   const { email, newPassword } = req.body;
-  const password_hash = await bcrypt.hash(newPassword, 12);
-  await pool.execute(
-    'UPDATE users SET password_hash = ? WHERE email = ?',
-    [password_hash, email]
-  );
-  res.json({ message: 'Password reset successfully' });
+  try {
+    const password_hash = await bcrypt.hash(newPassword, 12);
+    await pool.execute(
+      'UPDATE users SET password_hash = ? WHERE email = ?',
+      [password_hash, email]
+    );
+    await writeLog({ userRole: 'user', action: 'RESET_PASSWORD', status: 'success' });
+    res.json({ message: 'Password reset successfully' });
+  } catch (err) {
+    console.error('[reset-password]', err);
+    await writeLog({ userRole: 'user', action: 'RESET_PASSWORD', status: 'failure' });
+    res.status(500).json({ error: 'Password reset failed' });
+  }
 });
 
 // POST /api/auth/send-otp
@@ -354,6 +425,24 @@ router.post("/email-verify-otp", (req, res) => {
   } catch (err) {
     console.error("Failed to verify OTP:", err);
     res.status(500).json({ error: "Failed to verify OTP" });
+  }
+});
+
+// PUBLIC HANDSHAKE 2FA ONBOARDING RESOURCE GENERATOR
+router.post('/generate-onboarding-2fa', async (req, res) => {
+  try {
+    if (!req.session.pendingUser || !req.session.pendingUser.isSetupPending) {
+      return res.status(403).json({ error: 'Access denied. Session parameters are out of bounds.' });
+    }
+
+    const { username } = req.session.pendingUser;
+    const secret = require('../utils/totp').generateSecret();
+    const qrCode = await require('../utils/totp').generateQRCode(username, secret);
+
+    res.json({ qrCode, tempSecret: secret });
+  } catch (err) {
+    console.error('[generate-onboarding-2fa]', err);
+    res.status(500).json({ error: 'Failed to safely generate onboarding security streams.' });
   }
 });
 

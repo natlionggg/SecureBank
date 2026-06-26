@@ -1,7 +1,7 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
 const { body } = require('express-validator');
-const { pool } = require('../config/database');
+const { pool, runTransaction } = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
 const { writeLog } = require('../utils/logger');
 const { handleValidation, PATTERNS } = require('../middleware/validation');
@@ -9,6 +9,23 @@ const { generateSecret, generateQRCode, verifyTOTP } = require('../utils/totp');
 
 const router = express.Router();
 const BCRYPT_ROUNDS = 12;
+const crypto = require('crypto');
+const ENCRYPTION_KEY = Buffer.from(process.env.DB_ENCRYPTION_KEY || '0'.repeat(64), 'hex');
+const IV_LENGTH = 16;
+
+function encryptSecret(text) {
+  if (!text) return null;
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+  let encrypted = cipher.update(text, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+  return `${iv.toString('hex')}:${encrypted}:${authTag}`;
+}
+
+// Anti-Replay Cache Registry for Settings Onboarding Flow
+const profileReplayCache = new Set();
+setInterval(() => profileReplayCache.clear(), 30000);
 
 // Dashboard summary: balance + recent transactions.
 router.get('/dashboard', requireAuth('user'), async (req, res) => {
@@ -80,6 +97,12 @@ router.post('/verify-and-activate-2fa', requireAuth('user'), async (req, res) =>
   }
 
   try {
+    // DEFENSE FIX: PROFILE SETTINGS ANTI-REPLAY GATE Check
+    const replayCacheKey = `${userId}:${token}`;
+    if (profileReplayCache.has(replayCacheKey)) {
+      return res.status(400).json({ error: 'This token has already been used to bind a device configuration. Please wait for a new code.' });
+    }
+
     // Cryptographically check the typed token against the unverified secret key
     const isValid = verifyTOTP(token, tempSecret);
 
@@ -87,10 +110,16 @@ router.post('/verify-and-activate-2fa', requireAuth('user'), async (req, res) =>
       return res.status(400).json({ error: 'Invalid verification token. Activation failed.' });
     }
 
+    // Mark token as spent for the remainder of its active 30-second window
+    profileReplayCache.add(replayCacheKey);
+
+    // Encrypt the plain text string payload array before writing to database structures
+    const encryptedSecret = encryptSecret(tempSecret);
+
     // Lock the secret column permanently ONLY after successful token roundtrip
     await pool.execute(
       'UPDATE users SET otp_secret = ?, otp_enabled = 1 WHERE user_id = ?',
-      [tempSecret, userId]
+      [encryptedSecret, userId]
     );
 
     // Track the security audit trail
@@ -211,8 +240,11 @@ router.post(
 
 router.delete('/recipients/:id', requireAuth('user'), async (req, res) => {
   const userId = req.session.user.id;
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid id' });
+  // IDs can exceed JS's safe integer range (2^53-1), so keep the param as a
+  // string. Number() would silently corrupt large values; MySQL compares the
+  // numeric string to the BIGINT column by value.
+  const id = String(req.params.id);
+  if (!/^[0-9]+$/.test(id)) return res.status(400).json({ error: 'Invalid id' });
   try {
     const [result] = await pool.execute(
       'DELETE FROM user_recipients WHERE user_recipient_id = ? AND user_id = ?',
@@ -264,63 +296,85 @@ router.post(
     const amount = Number.parseFloat(req.body.amount);
     const description = (req.body.description || 'Fund transfer').toString().slice(0, 100);
 
-    if (recipientId === userId) return res.status(400).json({ error: 'Cannot transfer to yourself' });
-    if (!(amount > 0)) return res.status(400).json({ error: 'Amount must be positive' });
+    if (recipientId === userId) {
+      await writeLog({ userId, userRole: 'user', action: 'TRANSFER', status: 'failure' });
+      return res.status(400).json({ error: 'Cannot transfer to yourself' });
+    }
+    if (!(amount > 0)) {
+      await writeLog({ userId, userRole: 'user', action: 'TRANSFER', status: 'failure' });
+      return res.status(400).json({ error: 'Amount must be positive' });
+    }
 
-    const conn = await pool.getConnection();
     try {
-      await conn.beginTransaction();
-      const [[sender]] = await conn.execute(
-        'SELECT user_id, balance, status FROM users WHERE user_id = ? FOR UPDATE',
-        [userId]
-      );
-      const [[recipient]] = await conn.execute(
-        'SELECT user_id, status FROM users WHERE user_id = ? FOR UPDATE',
-        [recipientId]
-      );
-      if (!sender || sender.status !== 'active') {
-        await conn.rollback();
-        return res.status(403).json({ error: 'Your account is not active' });
-      }
-      if (!recipient || recipient.status !== 'active') {
-        await conn.rollback();
-        return res.status(404).json({ error: 'Recipient is not available' });
-      }
-      if (Number(sender.balance) < amount) {
-        await conn.rollback();
-        return res.status(400).json({ error: 'Insufficient balance' });
-      }
+      await runTransaction(async (conn) => {
+        const [[sender]] = await conn.execute(
+          'SELECT user_id, balance, status FROM users WHERE user_id = ? FOR UPDATE',
+          [userId]
+        );
+        const [[recipient]] = await conn.execute(
+          'SELECT user_id, status FROM users WHERE user_id = ? FOR UPDATE',
+          [recipientId]
+        );
+        if (!sender || sender.status !== 'active') {
+          throw { status: 403, json: { error: 'Your account is not active' } };
+        }
+        if (!recipient || recipient.status !== 'active') {
+          throw { status: 404, json: { error: 'Recipient is not available' } };
+        }
+        if (Number(sender.balance) < amount) {
+          throw { status: 400, json: { error: 'Insufficient balance' } };
+        }
 
-      await conn.execute(
-        'UPDATE users SET balance = balance - ? WHERE user_id = ?',
-        [amount, userId]
-      );
-      await conn.execute(
-        'UPDATE users SET balance = balance + ? WHERE user_id = ?',
-        [amount, recipientId]
-      );
-      await conn.execute(
-        `INSERT INTO transaction_history (user_id, recipient_id, amount, description)
-         VALUES (?, ?, ?, ?)`,
-        [userId, recipientId, -amount, description]
-      );
-      await conn.execute(
-        `INSERT INTO transaction_history (user_id, recipient_id, amount, description)
-         VALUES (?, ?, ?, ?)`,
-        [recipientId, userId, amount, description]
-      );
-      await conn.commit();
+        await conn.execute(
+          'UPDATE users SET balance = balance - ? WHERE user_id = ?',
+          [amount, userId]
+        );
+        await conn.execute(
+          'UPDATE users SET balance = balance + ? WHERE user_id = ?',
+          [amount, recipientId]
+        );
+        await conn.execute(
+          `INSERT INTO transaction_history (user_id, recipient_id, amount, description)
+           VALUES (?, ?, ?, ?)`,
+          [userId, recipientId, -amount, description]
+        );
+        await conn.execute(
+          `INSERT INTO transaction_history (user_id, recipient_id, amount, description)
+           VALUES (?, ?, ?, ?)`,
+          [recipientId, userId, amount, description]
+        );
+      });
+
       await writeLog({ userId, userRole: 'user', action: 'TRANSFER', status: 'success' });
       res.json({ message: 'Transfer completed' });
     } catch (err) {
-      await conn.rollback();
-      console.error('[transfer]', err);
       await writeLog({ userId, userRole: 'user', action: 'TRANSFER', status: 'failure' });
+      // If our transaction helper threw a shaped error, respond accordingly
+      if (err && err.status && err.json) return res.status(err.status).json(err.json);
+      console.error('[transfer]', err);
       res.status(500).json({ error: 'Transfer failed' });
-    } finally {
-      conn.release();
     }
   }
 );
+
+// ==========================================
+// START: DISABLE MULTI-FACTOR OPT-OUT ROUTE
+// ==========================================
+router.post('/disable-2fa', requireAuth('user'), async (req, res) => {
+  const userId = req.session.user.id;
+  try {
+    await pool.execute(
+      'UPDATE users SET otp_secret = NULL, otp_enabled = 0 WHERE user_id = ?',
+      [userId]
+    );
+
+    await writeLog({ userId, userRole: 'user', action: '2FA_DISABLE', status: 'success' });
+    res.json({ message: 'Two-Factor Authentication has been successfully disabled.' });
+  } catch (err) {
+    console.error('[disable-2fa]', err);
+    res.status(500).json({ error: 'Failed to modify security configurations.' });
+  }
+});
+// ==========================================
 
 module.exports = router;
