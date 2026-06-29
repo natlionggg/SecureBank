@@ -31,18 +31,20 @@ export default function Profile() {
 
   // --- UI Layout Controls ---
   const [isConfirmingDisable, setIsConfirmingDisable] = useState(false); // In-card confirmation block state
+  const [mfaBusy, setMfaBusy] = useState(false);
 
   const [cur, setCur] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [pwError, setPwError] = useState('');
   const [pwOk, setPwOk] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [pwBusy, setPwBusy] = useState(false);
 
   // --- Dynamic Profile Edit Management States ---
   const [isEditing, setIsEditing] = useState(false);
   const [profileSuccess, setProfileSuccess] = useState('');
   const [profileError, setProfileError] = useState('');
+  const [profileBusy, setProfileBusy] = useState(false);
   const [editForm, setEditForm] = useState({
     first_name: '',
     last_name: '',
@@ -108,7 +110,7 @@ export default function Profile() {
   };
 
   const handleDisable2FA = async () => {
-    setBusy(true);
+    setMfaBusy(true);
     try {
       setError('');
       setMfaSuccess('');
@@ -124,7 +126,7 @@ export default function Profile() {
     } catch (e: any) {
       setMfaError(e.response?.data?.error || e.message || 'Failed to safely remove authentication parameters.');
     } finally {
-      setBusy(false);
+      setMfaBusy(false);
     }
   };
 
@@ -132,18 +134,18 @@ export default function Profile() {
     e.preventDefault();
     setPwError(''); setPwOk('');
     if (!cur || !next || !confirm) return setPwError('All fields are required.');
-    if (!PATTERNS.password.test(next))
-      return setPwError('New password must be 8+ chars with upper, lower, digit, and symbol.');
-    if (next !== confirm) return setPwError('New passwords do not match.');
-    setBusy(true);
+    if (!/^\d{6}$/.test(next))
+      return setPwError('New PIN must be exactly 6 digits.');
+    if (next !== confirm) return setPwError('New PINs do not match.');
+    setPwBusy(true);
     try {
       await api.put('/user/password', { current_password: cur, new_password: next });
-      setPwOk('Password updated.');
+      setPwOk('PIN updated.');
       setCur(''); setNext(''); setConfirm('');
     } catch (e: any) {
       setPwError(e.message);
     } finally {
-      setBusy(false);
+      setPwBusy(false);
     }
   };
 
@@ -164,7 +166,7 @@ export default function Profile() {
       return setProfileError('Phone number must be exactly 8 digits long.');
     }
 
-    setBusy(true);
+    setProfileBusy(true);
     try {
       const response = await api.put<{ message: string }>('/user/profile', editForm);
       setProfileSuccess(response.message);
@@ -176,7 +178,7 @@ export default function Profile() {
     } catch (err: any) {
       setProfileError(err.response?.data?.error || err.message || 'Validation gate failed.');
     } finally {
-      setBusy(false);
+      setProfileBusy(false);
     }
   };
 
@@ -336,25 +338,25 @@ export default function Profile() {
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={profileBusy}
                 className="w-full mt-2 bg-blue-600 text-white text-sm py-2.5 rounded-lg font-medium hover:bg-blue-700 transition-colors shadow-sm disabled:opacity-60"
               >
-                {busy ? 'Saving changes...' : 'Save Profile Changes'}
+                {profileBusy ? 'Saving changes...' : 'Save Profile Changes'}
               </button>
             </form>
           )}
         </div>
 
         <div className="bg-white rounded-lg shadow p-4 sm:p-6">
-          <h3 className="text-lg sm:text-xl text-gray-800 mb-4">Change Password</h3>
+          <h3 className="text-lg sm:text-xl text-gray-800 mb-4">Change PIN</h3>
           <form onSubmit={onChangePassword} className="space-y-4">
-            <PwField label="Current Password" value={cur} onChange={setCur} />
-            <PwField label="New Password" value={next} onChange={setNext} hint="Min 8 chars, upper/lower/digit/symbol" />
-            <PwField label="Confirm New Password" value={confirm} onChange={setConfirm} />
+            <PinField label="Current PIN" value={cur} onChange={setCur} />
+            <PinField label="New PIN" value={next} onChange={setNext} hint="Exactly 6 digits" />
+            <PinField label="Confirm New PIN" value={confirm} onChange={setConfirm} />
             {pwError && <div className="bg-red-50 border border-red-300 text-red-700 px-4 py-3 rounded-lg text-sm">{pwError}</div>}
             {pwOk && <div className="bg-green-50 border border-green-300 text-green-700 px-4 py-3 rounded-lg text-sm">{pwOk}</div>}
-            <button type="submit" disabled={busy} className="w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700 disabled:opacity-60">
-              {busy ? 'Updating…' : 'Update Password'}
+            <button type="submit" disabled={pwBusy} className="w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700 disabled:opacity-60">
+              {pwBusy ? 'Updating…' : 'Update PIN'}
             </button>
           </form>
         </div>
@@ -435,7 +437,7 @@ export default function Profile() {
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={mfaBusy}
                     onClick={handleDisable2FA}
                     className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs rounded font-medium transition-colors"
                   >
@@ -509,16 +511,18 @@ function Detail({ label, value }: { label: string; value: string }) {
   );
 }
 
-function PwField({ label, value, onChange, hint }: { label: string; value: string; onChange: (v: string) => void; hint?: string }) {
+function PinField({ label, value, onChange, hint }: { label: string; value: string; onChange: (v: string) => void; hint?: string }) {
   return (
     <div>
       <label className="block text-sm sm:text-base text-gray-700 mb-2">{label}</label>
       <input
         type="password"
+        inputMode="numeric"
+        pattern="[0-9]*"
         value={value}
-        onChange={(e) => onChange(e.target.value)}
-        maxLength={128}
-        className="w-full px-4 py-2 text-sm sm:text-base border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+        onChange={(e) => onChange(e.target.value.replace(/\D/g, ''))}
+        maxLength={6}
+        className="w-full text-center tracking-widest text-lg font-bold px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
       />
       {hint && <p className="text-xs text-gray-500 mt-1">{hint}</p>}
     </div>
