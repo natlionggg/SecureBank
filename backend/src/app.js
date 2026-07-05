@@ -53,7 +53,7 @@ app.use(generalLimiter);
 app.use(verifyCsrfToken);
 
 app.get('/api/health', (req, res) => res.json({ ok: true }));
-app.use('/api/auth', authRoutes);
+app.use('/api/auth', authRoutes.router);
 app.use('/api/user', userRoutes);
 app.use('/api/admin', adminRoutes);
 
