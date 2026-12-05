@@ -1,11 +1,28 @@
 # SecureBank — ICT2216 Group 22
 
-Baseline frontend and backend for the **SecureBank** secure internet-banking
-project. Every backlog feature has a dedicated page and API route in this
-baseline so each owner can branch off and start work immediately.
-
 > **Lab P2 · Group 22 · SecureBankers**
 > SE: Nicholas, Alvin, Nathaniel · IS: Emily, Yue Heng, Wen Hao, Elroy, Reagan
+
+---
+
+## Overview
+
+SecureBank is a full-stack internet-banking web app built by an 8-person team for
+ICT2216 Secure Software Development at SIT. It includes user and admin portals,
+OTP-based 2FA, audit logging, atomic fund transfers and a CI/CD deployment pipeline.
+
+## My contributions (Nathaniel)
+
+- **Security audit logging:** captured client IP addresses across all audit log
+  writes, fixed role attribution for IT and business admins (replacing a hardcoded
+  `admin` role), logged successful logins before session regeneration, and added
+  missing failure logs for profile updates and 2FA changes
+- **Production deployment fix:** resolved a `MODULE_NOT_FOUND` crash in production by
+  precompiling the TypeScript email templates with `tsc`, adding a build step to the
+  GitHub Actions deploy job, and removing the runtime `ts-node` dependency
+- **Build fixes:** resolved TypeScript build failures (an ESM/CJS conflict and
+  TypeScript 6 deprecations) that were blocking deployment
+- **Repository management:** set up the repo and ran an issue-driven branch → PR workflow
 
 ---
 
@@ -17,11 +34,6 @@ baseline so each owner can branch off and start work immediately.
 | Backend  | Node.js · Express · MySQL2 · bcrypt · express-session · helmet · express-rate-limit · express-validator |
 | Database | MySQL 8 (schema from `Securebank.sql`)                                             |
 | Dev tools| GitHub · npm · tunnel-ssh (dev-only helper for the cloud MySQL via SSH)            |
-
-Packages reserved for **Backlog #14 — 2FA (Yue Heng)** and not yet installed:
-`twilio`, `nodemailer`, `otplib` / `speakeasy`. Add them when you start that
-ticket — the login flow already has a clean hook point right before
-`req.session.regenerate(...)`.
 
 ---
 
@@ -61,6 +73,9 @@ SecureBank/
 
 ## 3. Backlog → Page / API mapping
 
+> This table reflects the initial task allocation. Ownership changed during the
+> project; see "My contributions" above for my final scope.
+
 | #  | Backlog item                       | Owner             | Page                                                       | API                                                                |
 |----|------------------------------------|-------------------|------------------------------------------------------------|--------------------------------------------------------------------|
 | 1  | User Login/Logout                  | Wen Hao           | `frontend/src/pages/Login.tsx`                             | `POST /api/auth/login` · `POST /api/auth/logout` · `GET /api/auth/captcha` |
@@ -80,7 +95,7 @@ SecureBank/
 
 ---
 
-## 4. Security baseline already in place
+## 4. Security features
 
 - **Password storage** — bcrypt cost 12 (`routes/auth.js`, `routes/users.js`).
 - **Parameterized SQL everywhere** — every query uses `pool.execute(sql, [params])`. No string concatenation.
@@ -148,21 +163,17 @@ similar) in `backend/.env` and point Vite at it via `frontend/.env`:
 
 ---
 
-## 6. Default credentials after seeding
+## 6. Seeded accounts
 
-| Role  | Username   | Password        | Notes                                                |
-|-------|------------|-----------------|------------------------------------------------------|
-| Admin | `admin`    | `Admin@123`     | full admin access                                    |
-| User  | `john.doe` (and the rest of the seeded users) | `Password@123` | every seeded user shares this password until they change it |
-
-Change them via the Change-Password page after first login.
+Seeded admin and user passwords are set at seed time via `SEED_ADMIN_PW` and
+`SEED_USER_PW` (see 5.2). Change them via the Change-Password page after first login.
 
 ---
 
 ## 7. Manual verification checklist
 
 - [ ] `GET /api/health` returns `{ ok: true }`.
-- [ ] Login as `john.doe / Password@123` succeeds; dashboard shows balance from MySQL.
+- [ ] Login as a seeded user succeeds; dashboard shows balance from MySQL.
 - [ ] Five failed logins within 15 minutes return HTTP 423 (account locked).
 - [ ] Transfer from one seeded user to another updates both balances atomically.
 - [ ] Suspending a user from the admin page prevents them from logging in.
@@ -171,21 +182,7 @@ Change them via the Change-Password page after first login.
 
 ---
 
-## 8. Notes for assignees
-
-- **2FA (Yue Heng)** — add the OTP step between the successful `bcrypt.compare`
-  and the `req.session.regenerate(...)` call in `routes/auth.js`. The
-  `users.otp_secret` column from the schema is already available; install
-  `otplib` for authenticator apps, `twilio` for SMS, `nodemailer` for email.
-- **QR transfer (Nathaniel)** — `qrcode` is already a backend dependency. Add a
-  short-lived signed payload (e.g. a JWT with 6-7 minute expiry) and a
-  `POST /api/user/transfer/qr` endpoint that consumes it.
-- **DB backup (Reagan)** — add `backend/scripts/backupDb.js` that shells out to
-  `mysqldump` on a cron, and uploads to wherever your team agrees.
-
----
-
-## 9. Important — never commit secrets
+## 8. Important — never commit secrets
 
 - `.env` is gitignored. **Do not** check it in.
 - Real DB / SSH credentials live only in your local `.env`.
